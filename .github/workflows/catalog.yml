@@ -13,8 +13,10 @@ name: catalog-sync
 #   CLOUDFLARE_ACCOUNT_ID  —— b11b5b7deeaeb924237023a71f553307
 #   AMJ_PROXIES（可选）     —— 爱美剧撞墙时轮换出口，格式见 cloud/amj.py
 on:
-  schedule:
-    - cron: "30 18 * * *"
+  # 2026-11-27 起暂时只留手动：11-28/29/30 还有三天全量灌库，每天的额度（10 万行）要留给它。
+  # 12 月 1 日后再把下面两行放开：
+  # schedule:
+  #   - cron: "30 18 * * *"
   workflow_dispatch:
     inputs:
       window:
