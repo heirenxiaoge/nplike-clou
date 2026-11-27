@@ -24,9 +24,9 @@ on:
         required: false
         default: "72"
       stale_days:
-        description: "线路多久没再出现就判 stale（天）。别小于 window/24，否则会把没更新的老片全判死"
+        description: "线路多久没再出现就判 stale（天）。别小于 window/24，否则会把没更新的老片全判死。⚠️ 2026-11-27~30 期间默认 36500（等于关闭），因为全量 links 要到 11-28 才灌，提前扫描会把老库 3 万多条线路全判死"
         required: false
-        default: "30"
+        default: "36500"
       sites:
         description: "只跑指定站（逗号分隔，空=全部 7 站）"
         required: false
@@ -60,7 +60,7 @@ jobs:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
       WINDOW: ${{ github.event.inputs.window || '72' }}
-      STALE_DAYS: ${{ github.event.inputs.stale_days || '30' }}
+      STALE_DAYS: ${{ github.event.inputs.stale_days || '36500' }}
       SITES: ${{ github.event.inputs.sites || '' }}
       FULL: ${{ github.event.inputs.full == 'true' && '1' || '0' }}
       APPLY: ${{ github.event.inputs.apply != 'false' && '1' || '0' }}
