@@ -1,0 +1,148 @@
+name: catalog-sync
+
+# 每天 18:30 UTC（北京时间 02:30）拉一次增量：抓取 → 聚合 → 拆桶 → 灌 D1。
+#
+# 为什么不是一步灌完：
+#   1. D1 免费版每天只有 10 万行写入额度，整包（29 万行）会被直接拒（code 7500）；
+#   2. wrangler 单次 --file 太大会 HTTP 400（D1 单语句 ~100KB 上限）；
+#   3. 按「先能看、再能播、最后补分集」的顺序灌，中途失败也不会让 App 打不开。
+# 所以这里走和本地一样的 split_sql.py + load_remote.py（分批 400 条语句，失败重试 3 次）。
+#
+# 需要的仓库 secret：
+#   CLOUDFLARE_API_TOKEN   —— Workers/D1 编辑权限
+#   CLOUDFLARE_ACCOUNT_ID  —— b11b5b7deeaeb924237023a71f553307
+#   AMJ_PROXIES（可选）     —— 爱美剧撞墙时轮换出口，格式见 cloud/amj.py
+on:
+  schedule:
+    - cron: "30 18 * * *"
+  workflow_dispatch:
+    inputs:
+      window:
+        description: "增量时间窗（小时）。72 = 回溯三天，配合 stale_days=30 用"
+        required: false
+        default: "72"
+      stale_days:
+        description: "线路多久没再出现就判 stale（天）。别小于 window/24，否则会把没更新的老片全判死"
+        required: false
+        default: "30"
+      sites:
+        description: "只跑指定站（逗号分隔，空=全部 7 站）"
+        required: false
+        default: ""
+      full:
+        description: "忽略水位线，按窗口全量扫一遍（会吃很多写入额度，慎用）"
+        type: boolean
+        required: false
+        default: false
+      apply:
+        description: "只生成 SQL 不灌库（演练）"
+        type: boolean
+        required: false
+        default: true
+      enrich:
+        description: "顺手抓一遍简介/演职人员（CMS 详情，约 15-30 分钟，也吃写入额度）"
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: catalog-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      PYTHONIOENCODING: utf-8
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      WINDOW: ${{ github.event.inputs.window || '72' }}
+      STALE_DAYS: ${{ github.event.inputs.stale_days || '30' }}
+      SITES: ${{ github.event.inputs.sites || '' }}
+      FULL: ${{ github.event.inputs.full == 'true' && '1' || '0' }}
+      APPLY: ${{ github.event.inputs.apply != 'false' && '1' || '0' }}
+      ENRICH: ${{ github.event.inputs.enrich == 'true' && '1' || '0' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: cloud/requirements.txt
+
+      - name: Install deps
+        run: pip install -r cloud/requirements.txt
+
+      - name: Fetch (7 站 + 可选 amj)
+        working-directory: cloud
+        env:
+          AMJ_PROXIES: ${{ secrets.AMJ_PROXIES }}
+          AMJ_DETAIL_PER_TYPE: "12"
+          AMJ_DETAIL_SLEEP: "2.5"
+          AMJ_ROTATE_ON_BLOCK: ${{ github.event.inputs.full == 'true' && '1' || '0' }}
+        run: |
+          ARGS="--window $WINDOW --out out/raw.json --amj-pages 1 --amj-limit 12"
+          if [ "$FULL" = "1" ]; then ARGS="$ARGS --full"; fi
+          if [ -n "$SITES" ]; then ARGS="$ARGS --sites $SITES"; fi
+          python fetch.py $ARGS
+
+      - name: Match & emit SQL
+        working-directory: cloud
+        run: |
+          python match.py --raw out/raw.json --out out/upsert.sql \
+            --pending out/pending.jsonl --stale-days "$STALE_DAYS"
+
+      - name: Split into buckets
+        working-directory: cloud
+        run: python split_sql.py --sql out/upsert.sql --out-dir out/split
+
+      - name: Report bucket sizes
+        working-directory: cloud
+        run: |
+          for f in out/split/*.sql; do
+            printf '%-40s %6s 语句 %8.1f KB\n' "$(basename "$f")" "$(grep -c . "$f")" "$(du -k "$f" | cut -f1)"
+          done
+
+      # 顺序不能换：subjects/tags 先立条目，links 决定 has_play，other 里是 stale + has_play 重算，
+      # facets 依赖重算后的 has_play，lines 是详情页分集明细（最后、也最大）。
+      - name: Apply to D1
+        if: env.APPLY == '1'
+        working-directory: cloud
+        run: |
+          set -e
+          for b in subjects tags links other facets_clear facets lines; do
+            f="out/split/upsert.$b.sql"
+            if [ ! -s "$f" ]; then echo "跳过 $b（无语句）"; continue; fi
+            echo "=== 灌 $b ==="
+            python load_remote.py --sql "$f"
+          done
+
+      - name: Enrich (optional)
+        if: env.ENRICH == '1' && env.APPLY == '1'
+        working-directory: cloud
+        run: |
+          python -u blurb.py --workers 6 --skip-sites "wujin" \
+            --out out/enrich_cms.jsonl --sql-out out/enrich.sql
+          python load_remote.py --sql out/enrich.sql
+
+      - name: Self-check
+        if: env.APPLY == '1'
+        working-directory: cloud/worker
+        run: |
+          npx --yes wrangler@4 d1 execute nplike --remote --yes --json \
+            --command="SELECT (SELECT COUNT(*) FROM subjects) subjects, (SELECT COUNT(*) FROM subjects WHERE has_play=1) playable, (SELECT COUNT(*) FROM links) links, (SELECT COUNT(*) FROM subject_lines) lines"
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: catalog-out
+          path: |
+            cloud/out/upsert.sql
+            cloud/out/pending.jsonl
+            cloud/out/split/*.sql
+            cloud/out/raw.json
+          if-no-files-found: warn
+          retention-days: 7
