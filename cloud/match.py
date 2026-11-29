@@ -193,8 +193,7 @@ def aggregate(raw_items: list[dict], seed: list[dict], seen_at: str = ""):
         years = Counter(r["year"] for r in rows if r["year"])
         areas = Counter(r["area"] for r in rows if r["area"])
         kinds = Counter(r["kind"] for r in rows if r["kind"] and r["kind"] != "其他")
-        # 子类（动作片/国产剧/古装仙侠…）同样取多数：7 站里有的站给了子类、有的只给大类
-        cats = Counter(r["cat"] for r in rows if r.get("cat"))
+        # 子类（动作片/国产剧/古装仙侠…）取多数，但必须与最终 kind 同源，见下面
         # 备注只认「更新说明」：源站常把「国语」「HD中字」「抢先版」写进 vod_remarks，
         # 直接拼到卡片上会变成「更新国语」这种怪值，所以先过一遍白名单
         cleaned = [clean_remark(r.get("remarks") or "") for r in rows]
@@ -205,10 +204,23 @@ def aggregate(raw_items: list[dict], seed: list[dict], seen_at: str = ""):
         year = str(seed_row.get("year") or pick(years, ""))
         area = seed_row.get("area") or pick(areas, "")
         kind = seed_row.get("kind") or pick(kinds, "其他")
-        cat = seed_row.get("cat") or pick(cats, "")
+        # 子类必须和大类同源：不同站会把同一部片子打成不同大类（电影/短剧/动漫），
+        # 如果 kind 和 cat 各取各的多数，就会出现「电影 + 现代都市」「剧集 + 港台综艺」
+        # 这种混搭（2026-11-29 用户看到的子分类错乱就是它）。
+        if seed_row.get("cat"):
+            cat = seed_row["cat"]
+        else:
+            same_kind = Counter(
+                r["cat"] for r in rows if r.get("cat") and (r.get("kind") or "") == kind
+            )
+            cat = pick(same_kind, "")
         # 片子的地区定下来之后再校正一次子类：站点常把「地区」和「分类」写矛盾
         # （例：2010 年大陆年代剧《步步惊心》在最大资源网被归到「泰剧」）。
         cat = taxonomy.harmonize(kind, cat, area)
+        # 最后兜一道：子类必须在这个大类的词表里，否则清空（宁缺勿错）。
+        # 影视解说/预告片/科普学习 的 CAT 是空的，所以它们永远没有子类。
+        if cat and cat not in (taxonomy.CAT.get(kind) or []):
+            cat = ""
         # 赛事转播常被站点当成电影/动漫上架（「11月28日 26-27赛季NBA常规赛 A VS B」），
         # 标题是最可靠的信号，聚合时按标题纠回「体育赛事」。
         if taxonomy.looks_like_sport(title):

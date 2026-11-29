@@ -80,6 +80,11 @@ function authed(req: Request, env: Env): boolean {
   return got === expect;
 }
 
+// 短剧有独立的 App 页面（底栏「短剧」），不参与影视域的「全部」列表和分面：
+// 否则 2 万多部短剧按 updated_at 排序会把电影/剧集全挤到后面。
+// 短剧域请求时显式带 kind=短剧，走下面的正常分支，不受这条排除影响。
+const DRAMA_KIND = "短剧";
+
 // ---------------------------------------------------------------------------
 // 列表：GET /api/v1/subjects?kind=&area=&year=&q=&sort=updated|rating&cursor=&size=
 // ---------------------------------------------------------------------------
@@ -102,6 +107,11 @@ async function listSubjects(req: Request, env: Env): Promise<Response> {
   if (kind) {
     where.push("kind = ?");
     args.push(kind);
+  } else if (!q) {
+    // 没指定 kind = 影视域「全部」：排除短剧（短剧在底栏「短剧」页里单独展示）。
+    // 但搜索（q 非空）要覆盖全库，所以带搜索词时不排除，否则影视域搜不到任何短剧。
+    where.push("kind <> ?");
+    args.push(DRAMA_KIND);
   }
   if (cat) {
     where.push("cat = ?");
@@ -173,16 +183,45 @@ async function listSubjects(req: Request, env: Env): Promise<Response> {
         )
       : null;
 
-  // 总数直接数同一套 WHERE：分面表只有单维/固定组合的键，
-  // 「电影 + 动作」「动作 + 英语」这类交叉条件用分面键会算错（会和列表对不上）
+  // 总数：优先读 facets 表（每日整表重建，按 has_play=1 统计），只有分面表算不出来时才 COUNT。
+  // 一条 COUNT(*) FROM subjects 会扫 4 万多行、直接吃掉 D1 免费额度（500 万行/天），
+  // 而 facets 表只有 3 千行，读一次便宜得多。
   let total: number | null = null;
-  try {
-    const row = await env.DB.prepare(`SELECT COUNT(*) AS n FROM subjects WHERE ${baseWhere.join(" AND ")}`)
-      .bind(...baseArgs)
-      .first<{ n: number }>();
-    if (row && row.n != null) total = row.n;
-  } catch {
-    total = null;
+  const facetable = !q && !lang && !genre;
+  if (facetable) {
+    try {
+      const key = comboKey(kind, cat, area, year);
+      if (key === "all") {
+        // 影视域「全部」要排除短剧（2 万多部会把其它大类挤下去），短剧有自己的页面
+        const rows = await env.DB.prepare("SELECT combo_key, total FROM facets WHERE combo_key IN ('all', ?)")
+          .bind(`kind=${DRAMA_KIND}`)
+          .all<{ combo_key: string; total: number }>();
+        let all = 0;
+        let drama = 0;
+        for (const r of rows.results || []) {
+          if (r.combo_key === "all") all = r.total;
+          else if (r.combo_key === `kind=${DRAMA_KIND}`) drama = r.total;
+        }
+        if (all > 0) total = Math.max(all - drama, 0);
+      } else {
+        const row = await env.DB.prepare("SELECT total FROM facets WHERE combo_key = ?")
+          .bind(key)
+          .first<{ total: number }>();
+        if (row && row.total != null) total = row.total;
+      }
+    } catch {
+      total = null;
+    }
+  }
+  if (total == null) {
+    try {
+      const row = await env.DB.prepare(`SELECT COUNT(*) AS n FROM subjects WHERE ${baseWhere.join(" AND ")}`)
+        .bind(...baseArgs)
+        .first<{ n: number }>();
+      if (row && row.n != null) total = row.n;
+    } catch {
+      total = null;
+    }
   }
 
   const body = {
@@ -211,7 +250,7 @@ async function listSubjects(req: Request, env: Env): Promise<Response> {
   }
   const res = json(body, {
     headers: {
-      "cache-control": "public, max-age=60",
+      "cache-control": "public, max-age=300",
       etag,
       "x-cache": "miss",
     },
@@ -559,13 +598,52 @@ function decodeBody(raw: Uint8Array, encoding: string): string | null {
 // （只渲染 total>0 的，所以天然不会出现点了没结果的空 chip）
 // ---------------------------------------------------------------------------
 // 维度顺序必须与 match.py 生成的 combo_key 段序一致（kind → cat → area → year）。
-const FACET_DIMS = ["kind", "cat", "area", "lang", "year"] as const;
+const FACET_DIMS = ["kind", "cat", "area", "lang", "year", "genre"] as const;
+
+/**
+ * 每个大类合法的子类（与 cloud/taxonomy.py 的 CAT 保持一致）。
+ * facets 表里可能残留「历史版本合并出来的跨界行」（kind=电影|cat=现代都市），
+ * 直接下发会让筛选行出现别的分类的子类，所以这里再兜一道白名单。
+ * 改了 taxonomy 的 CAT 记得同步这张表。
+ */
+const KIND_CATS: Record<string, string[]> = {
+  电影: ["4K电影", "Netflix电影", "动作片", "科幻片", "战争片", "灾难片", "恐怖片", "纪录片",
+    "悬疑片", "剧情片", "喜剧片", "爱情片", "犯罪片", "奇幻片", "动画片", "邵氏电影"],
+  剧集: ["Netflix自制剧", "国产剧", "香港剧", "欧美剧", "韩国剧", "台湾剧", "日本剧", "海外剧", "泰剧"],
+  综艺: ["大陆综艺", "日韩综艺", "港台综艺", "欧美综艺", "演唱会", "儿童儿歌"],
+  动漫: ["国产动漫", "日韩动漫", "欧美动漫", "港台动漫", "海外动漫"],
+  短剧: ["AI短剧", "AI动漫", "重生民国", "有声动漫", "女频恋爱", "反转爽剧", "脑洞悬疑",
+    "年代穿越", "古装仙侠", "现代都市", "言情总裁", "擦边短剧"],
+  伦理片: ["港台三级", "韩国伦理", "西方伦理", "日本伦理", "两性课堂", "写真热舞"],
+  体育赛事: ["篮球", "足球", "台球", "网球", "LPL", "其他赛事"],
+  预告片: [],
+  影视解说: [],
+  科普学习: [],
+};
 
 async function getFacets(env: Env, url: URL): Promise<Response> {
   // 带 kind / cat 参数时只返回该分类下的子类/地区/语言/年份，
   // 这样点「电影」「动作片」筛选行会跟着变（参考站点的联动效果）
   const kind = (url.searchParams.get("kind") || "").trim();
   const cat = (url.searchParams.get("cat") || "").trim();
+  // 影视域「全部」的 facets 不返回短剧：既不下发短剧 chip，all 总数也扣掉短剧
+  const hiddenKind = kind ? "" : DRAMA_KIND;
+
+  // 分面整表 3 千行，一次请求读一遍会把 D1 免费读额度吃光（500 万行/天）。
+  // 这里按 kind/cat 组合用边缘缓存挡 5 分钟，命中就不碰 D1。
+  const cache = caches.default;
+  // v 是缓存代次：改了分面生成逻辑就 +1，免得线上还挂着旧响应
+  const cacheKey = new Request(
+    `https://facets.internal/v2/?kind=${encodeURIComponent(kind)}&cat=${encodeURIComponent(cat)}`,
+    { method: "GET" }
+  );
+  const hit = await cache.match(cacheKey);
+  if (hit) {
+    const clone = new Response(hit.body, hit);
+    clone.headers.set("x-cache", "hit");
+    return clone;
+  }
+
   const rows = await env.DB.prepare("SELECT combo_key, total FROM facets").all<{ combo_key: string; total: number }>();
   const map: Record<string, number> = {};
   const buckets: Record<string, { value: string; total: number }[]> = {};
@@ -577,6 +655,7 @@ async function getFacets(env: Env, url: URL): Promise<Response> {
   const prefix = scopes.length ? `${scopes.join("|")}|` : "";
   for (const r of rows.results || []) {
     map[r.combo_key] = r.total;
+    if (hiddenKind && (r.combo_key === `kind=${hiddenKind}` || r.combo_key.startsWith(`kind=${hiddenKind}|`))) continue;
     let key = r.combo_key;
     if (prefix) {
       if (!key.startsWith(prefix)) continue;
@@ -592,15 +671,27 @@ async function getFacets(env: Env, url: URL): Promise<Response> {
     buckets[dim].push({ value, total: r.total });
   }
   for (const dim of FACET_DIMS) buckets[dim].sort((a, b) => b.total - a.total || a.value.localeCompare(b.value));
+  // 子类只保留属于当前大类的（库里可能残留跨界行）
+  if (kind) {
+    const allowed = KIND_CATS[kind];
+    buckets.cat = allowed
+      ? buckets.cat.filter((c) => allowed.includes(c.value))
+      : [];
+  }
   const allTotal = kind && cat
     ? map[`kind=${kind}|cat=${cat}`] ?? 0
     : kind
       ? map[`kind=${kind}`] ?? 0
-      : map.all ?? 0;
-  return json(
-    { all: allTotal, kind, cat, map, dims: buckets },
-    { headers: { "cache-control": "public, max-age=300" } }
-  );
+      : Math.max(0, (map.all ?? 0) - (map[`kind=${hiddenKind}`] ?? 0));
+  // `map` 不下发：里面有 2.9 千个组合键（100 KB+），App 只用 dims/all。
+  // 需要全量键的调试场景加 ?map=1。
+  const body: Record<string, unknown> = { all: allTotal, kind, cat, dims: buckets };
+  if (url.searchParams.get("map")) body.map = map;
+  const res = json(body, {
+    headers: { "cache-control": "public, max-age=300", "x-cache": "miss" },
+  });
+  await cache.put(cacheKey, res.clone());
+  return res;
 }
 
 // ---------------------------------------------------------------------------
@@ -690,6 +781,300 @@ async function reportDead(req: Request, env: Env): Promise<Response> {
 }
 
 // ---------------------------------------------------------------------------
+// 数据源运维接口（读写）——给 App「我的 → 设置 → 数据源」用
+//
+// 这些接口不参与片库主链路：App 打不开也只影响那一页，不影响列表/详情/播放。
+// 读：
+//   1) GET  /api/v1/admin/sources            站源清单 + 每站线路数 / 最近抓取时间
+//   2) GET  /api/v1/admin/source-cats?site=  代理抓该站 ac=list 的分类表（缓存 6h）
+//   3) GET  /api/v1/admin/pending-words      未映射分类词（tax_pending）
+//   4) GET  /api/v1/admin/cat-map?site=      人工接线 (site, raw) -> (kind, cat)
+// 写：
+//   5) POST /api/v1/admin/sources            加站 / 改站（key,name,api,enabled）
+//   6) POST /api/v1/admin/source-toggle      启停（key,enabled）
+//   7) POST /api/v1/admin/cat-map            新增/修改接线（site,raw,kind,cat）
+//   8) POST /api/v1/admin/cat-map/delete     删接线（site,raw）
+//
+// 写只落 D1 的 sources / cat_map 两张表；PC 端 `cloud/sync_from_worker.py` 会把它们
+// 拉回 movie-data/sources.json 与 out/taxonomy_map.json，抓取和打标才真正生效。
+// ---------------------------------------------------------------------------
+
+/**
+ * 站源种子：**首次调用时灌进 D1 的 sources 表**，之后一切以表为准
+ * （App 里加站/停用都写表，不再改这里）。保留这份种子是为了新库能自称。
+ */
+const SITE_SEED: Record<string, { name: string; api: string; enabled: boolean }> = {
+  wujin: { name: "无尽资源", api: "https://api.wujinapi.net/api.php/provide/vod", enabled: true },
+  zuidazy: { name: "最大资源", api: "http://zuidazy.me/api.php/provide/vod", enabled: true },
+  yinghua: { name: "樱花资源", api: "https://api.apiyhzy.com/api.php/provide/vod", enabled: true },
+  niuniu: { name: "牛牛点播", api: "https://api.niuniuzy.me/api.php/provide/vod", enabled: true },
+  sdzy: { name: "闪电资源", api: "https://sdzyapi.com/api.php/provide/vod", enabled: true },
+  maotai: { name: "茅台资源", api: "https://caiji.maotaizy.cc/api.php/provide/vod", enabled: true },
+  jisu: { name: "极速资源", api: "https://jszyapi.com/api.php/provide/vod", enabled: true },
+  dbzy: { name: "豆瓣资源", api: "https://dbzy.tv/api.php/provide/vod", enabled: false },
+};
+
+/** 现有 10 个大类。接线只能挂到这些大类下的子类，大类本身不允许新增。 */
+const KINDS = ["电影", "剧集", "动漫", "综艺", "体育赛事", "短剧", "预告片", "体育", "伦理片", "影视解说"];
+
+/** 抓源站时用的 UA：多数 CMS 只认浏览器 UA，默认 UA 会被 403。 */
+const CRAWL_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+type SourceRow = { site_key: string; name: string; api: string; enabled: number };
+
+/** 读站源表；空表时先用 SITE_SEED 灌一次。 */
+async function dbSources(env: Env): Promise<SourceRow[]> {
+  const cur = await env.DB.prepare(
+    "SELECT site_key, name, api, enabled FROM sources ORDER BY site_key"
+  ).all<SourceRow>();
+  const list = cur.results || [];
+  if (list.length > 0) return list;
+  const now = new Date().toISOString();
+  const stmt = env.DB.prepare(
+    "INSERT INTO sources(site_key, name, api, enabled, created_at) VALUES(?, ?, ?, ?, ?) ON CONFLICT(site_key) DO NOTHING"
+  );
+  try {
+    await env.DB.batch(
+      Object.keys(SITE_SEED).map((k) =>
+        stmt.bind(k, SITE_SEED[k].name, SITE_SEED[k].api, SITE_SEED[k].enabled ? 1 : 0, now)
+      )
+    );
+  } catch (err) {
+    // 灌种子失败（例如 D1 日写入额度用完）不该让整个请求 500：按空表返回空站点即可
+    console.warn("seed sources failed", String((err as Error)?.message || err));
+  }
+  const again = await env.DB.prepare(
+    "SELECT site_key, name, api, enabled FROM sources ORDER BY site_key"
+  ).all<SourceRow>();
+  return again.results || [];
+}
+
+/** 站源表一变，列表缓存就作废（否则新加的站要等 30 分钟才显示）。尽力而为，不阻断主流程。 */
+async function dropSourcesCache(env: Env): Promise<void> {
+  try {
+    await env.DB.prepare("DELETE FROM state WHERE k = ?").bind("admin_sources").run();
+  } catch (err) {
+    console.warn("drop admin_sources cache failed", String((err as Error)?.message || err));
+  }
+}
+
+/** state 缓存写失败（D1 额度/瞬时错误）不影响返回结果。 */
+async function putState(env: Env, key: string, value: string): Promise<void> {
+  try {
+    await env.DB.prepare(
+      "INSERT INTO state(k, v, updated_at) VALUES(?, ?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v, updated_at=excluded.updated_at"
+    )
+      .bind(key, value, new Date().toISOString())
+      .run();
+  } catch (err) {
+    console.warn("put state failed", key, String((err as Error)?.message || err));
+  }
+}
+
+async function adminSources(env: Env): Promise<Response> {
+  // links/subject_lines 都是 4 万行量级，COUNT(*) 要扫全表；用 state 缓存 30 分钟，
+  // 避免每次打开页面都读掉几万行配额。
+  const CACHE_KEY = "admin_sources";
+  const TTL = 1800;
+  const hit = await env.DB.prepare("SELECT v, updated_at FROM state WHERE k = ?")
+    .bind(CACHE_KEY)
+    .first<{ v: string; updated_at: string }>();
+  if (hit) {
+    const age = (Date.now() - Date.parse(hit.updated_at)) / 1000;
+    if (age >= 0 && age < TTL) {
+      try {
+        return json({ ...JSON.parse(hit.v), cached: true }, { headers: { "cache-control": "public, max-age=120" } });
+      } catch {
+        /* 缓存坏了就重算 */
+      }
+    }
+  }
+
+  const links = await env.DB.prepare(
+    "SELECT site, COUNT(*) AS n, MAX(last_seen_at) AS last FROM links GROUP BY site"
+  ).all<{ site: string; n: number; last: string | null }>();
+  const lines = await env.DB.prepare(
+    "SELECT site, COUNT(*) AS n FROM subject_lines GROUP BY site"
+  ).all<{ site: string; n: number }>();
+
+  const bySite: Record<string, { links: number; last: string | null }> = {};
+  for (const r of links.results || []) bySite[r.site] = { links: r.n, last: r.last };
+  const byLine: Record<string, number> = {};
+  for (const r of lines.results || []) byLine[r.site] = r.n;
+
+  const rows = await dbSources(env);
+  const sites = rows.map((r) => ({
+    key: r.site_key,
+    name: r.name,
+    api: r.api,
+    enabled: r.enabled === 1,
+    links: bySite[r.site_key]?.links ?? 0,
+    lines: byLine[r.site_key] ?? 0,
+    lastSeen: bySite[r.site_key]?.last ?? null,
+  }));
+  const payload = { sites };
+  await putState(env, CACHE_KEY, JSON.stringify(payload));
+  return json({ ...payload, cached: false }, { headers: { "cache-control": "public, max-age=120" } });
+}
+
+async function adminSourceCats(env: Env, url: URL): Promise<Response> {
+  const site = (url.searchParams.get("site") || "").trim();
+  const rows = await dbSources(env);
+  const meta = rows.find((r) => r.site_key === site);
+  if (!meta) return bad("unknown site");
+
+  const CACHE_KEY = `cats:${site}`;
+  const TTL = 6 * 3600; // 源站分类表很少变，缓存 6 小时
+  const fresh = (url.searchParams.get("refresh") || "") === "1";
+  const hit = await env.DB.prepare("SELECT v, updated_at FROM state WHERE k = ?")
+    .bind(CACHE_KEY)
+    .first<{ v: string; updated_at: string }>();
+  if (hit && !fresh) {
+    const age = (Date.now() - Date.parse(hit.updated_at)) / 1000;
+    if (age >= 0 && age < TTL) {
+      try {
+        return json({ ...JSON.parse(hit.v), cached: true });
+      } catch {
+        /* 重抓 */
+      }
+    }
+  }
+
+  let data: Row;
+  try {
+    const r = await fetch(`${meta.api}?ac=list`, {
+      headers: { "user-agent": CRAWL_UA, accept: "application/json" },
+      cf: { cacheTtl: 300 },
+    });
+    if (!r.ok) return bad(`源站返回 ${r.status}`, 502);
+    data = (await r.json()) as Row;
+  } catch (err) {
+    return bad(`抓取失败：${String((err as Error)?.message || err)}`, 502);
+  }
+
+  // CMS 的 class 是 [{type_id, type_name}, ...]；有的站放在 data.class 里
+  const rawClass = (Array.isArray(data?.class) ? data.class : (data?.data as Row)?.class) as unknown;
+  const classes = (Array.isArray(rawClass) ? rawClass : [])
+    .map((c) => {
+      const o = c as Row;
+      return { id: Number(o.type_id ?? o.id ?? 0), name: String(o.type_name ?? o.name ?? "").trim() };
+    })
+    .filter((c) => c.id > 0 && c.name.length > 0);
+
+  const payload = { site, name: meta.name, api: meta.api, classes, fetchedAt: new Date().toISOString() };
+  await putState(env, CACHE_KEY, JSON.stringify(payload));
+  return json({ ...payload, cached: false });
+}
+
+async function adminPendingWords(env: Env): Promise<Response> {
+  // tax_pending 里混着历史遗留：词后来已经进词表了，行却没清（「反转爽剧」「影视解说」等）。
+  // 这里拿 facets 的 kind=/cat= 做一次「已知词」过滤，避免把已生效的词当成待处理展示。
+  const rows = await env.DB.prepare(
+    "SELECT dim, raw, hits, sample_sid, updated_at FROM tax_pending ORDER BY hits DESC, raw ASC LIMIT 300"
+  ).all<{ dim: string; raw: string; hits: number; sample_sid: string | null; updated_at: string }>();
+  const knownRows = await env.DB.prepare("SELECT combo_key FROM facets").all<{ combo_key: string }>();
+  const known = new Set<string>();
+  for (const r of knownRows.results || []) {
+    const key = r.combo_key || "";
+    if (key.includes("|")) continue; // 组合键不带单维值
+    const eq = key.indexOf("=");
+    if (eq > 0) known.add(key.slice(eq + 1));
+  }
+  const JUNK = new Set(["暂无", "其它", "其他", "未知", "无", "其它片", "其他片"]);
+  const words = (rows.results || [])
+    .filter((r) => {
+      const raw = String(r.raw || "").trim();
+      if (raw.length < 2) return false;
+      if (JUNK.has(raw)) return false;
+      if (!/[\u4e00-\u9fa5A-Za-z]/.test(raw)) return false; // 纯符号/空串直接丢
+      return !known.has(raw);
+    })
+    .slice(0, 100);
+  return json(
+    { words, known: known.size },
+    { headers: { "cache-control": "public, max-age=300" } }
+  );
+}
+
+/** POST /api/v1/admin/sources —— 加站或改站（同 key 覆盖）。 */
+async function adminAddSource(req: Request, env: Env): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as Row;
+  const key = String(body.key ?? "").trim().toLowerCase();
+  const name = String(body.name ?? "").trim();
+  const api = String(body.api ?? "").trim();
+  if (!/^[a-z0-9_-]{2,20}$/.test(key)) return bad("key 只能是 2-20 位小写字母/数字/下划线/短横");
+  if (name.length < 1 || name.length > 20) return bad("站名要 1-20 个字");
+  if (!/^https?:\/\/[^\s]+$/i.test(api)) return bad("地址要以 http(s):// 开头");
+  const enabled = body.enabled === false ? 0 : 1;
+  await env.DB.prepare(
+    "INSERT INTO sources(site_key, name, api, enabled, created_at) VALUES(?, ?, ?, ?, ?) " +
+      "ON CONFLICT(site_key) DO UPDATE SET name=excluded.name, api=excluded.api, enabled=excluded.enabled"
+  )
+    .bind(key, name, api, enabled, new Date().toISOString())
+    .run();
+  await dropSourcesCache(env);
+  return json({ ok: true, key });
+}
+
+/** POST /api/v1/admin/source-toggle —— 启停一个站。 */
+async function adminToggleSource(req: Request, env: Env): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as Row;
+  const key = String(body.key ?? "").trim();
+  if (!key) return bad("missing key");
+  const enabled = body.enabled === true ? 1 : 0;
+  await env.DB.prepare("UPDATE sources SET enabled = ? WHERE site_key = ?").bind(enabled, key).run();
+  await dropSourcesCache(env);
+  return json({ ok: true, key, enabled: enabled === 1 });
+}
+
+/** GET /api/v1/admin/cat-map?site= —— 人工接线表。 */
+async function adminCatMap(env: Env, url: URL): Promise<Response> {
+  const site = (url.searchParams.get("site") || "").trim();
+  const rows = site
+    ? await env.DB.prepare(
+        "SELECT site, raw, kind, cat, created_at FROM cat_map WHERE site = ? ORDER BY raw"
+      )
+        .bind(site)
+        .all<{ site: string; raw: string; kind: string; cat: string; created_at: string }>()
+    : await env.DB.prepare(
+        "SELECT site, raw, kind, cat, created_at FROM cat_map ORDER BY site, raw"
+      ).all<{ site: string; raw: string; kind: string; cat: string; created_at: string }>();
+  return json({ maps: rows.results || [] }, { headers: { "cache-control": "no-store" } });
+}
+
+/** POST /api/v1/admin/cat-map —— 把某站一个分类词接到现有 (大类, 子类) 上。 */
+async function adminCatMapSave(req: Request, env: Env): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as Row;
+  const site = String(body.site ?? "").trim();
+  const raw = String(body.raw ?? "").trim();
+  const kind = String(body.kind ?? "").trim();
+  const cat = String(body.cat ?? "").trim();
+  if (!site) return bad("missing site");
+  if (raw.length < 1 || raw.length > 20) return bad("分类词要 1-20 个字");
+  if (!KINDS.includes(kind)) return bad(`大类必须是：${KINDS.join("/")}`);
+  if (cat.length < 1 || cat.length > 20) return bad("子类要 1-20 个字");
+  if (cat === kind) return bad("子类不能和大类同名");
+  await env.DB.prepare(
+    "INSERT INTO cat_map(site, raw, kind, cat, created_at) VALUES(?, ?, ?, ?, ?) " +
+      "ON CONFLICT(site, raw) DO UPDATE SET kind=excluded.kind, cat=excluded.cat, created_at=excluded.created_at"
+  )
+    .bind(site, raw, kind, cat, new Date().toISOString())
+    .run();
+  return json({ ok: true, site, raw, kind, cat });
+}
+
+/** POST /api/v1/admin/cat-map/delete —— 撤掉一条接线。 */
+async function adminCatMapDelete(req: Request, env: Env): Promise<Response> {
+  const body = (await req.json().catch(() => ({}))) as Row;
+  const site = String(body.site ?? "").trim();
+  const raw = String(body.raw ?? "").trim();
+  if (!site || !raw) return bad("missing site/raw");
+  await env.DB.prepare("DELETE FROM cat_map WHERE site = ? AND raw = ?").bind(site, raw).run();
+  return json({ ok: true, site, raw });
+}
+
+// ---------------------------------------------------------------------------
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     const url = new URL(req.url);
@@ -725,6 +1110,16 @@ export default {
 
       if (req.method === "POST" && p === "/api/v1/report/subjects") return await reportSubjects(req, env);
       if (req.method === "POST" && p === "/api/v1/report/dead") return await reportDead(req, env);
+
+      // 数据源运维（读写）
+      if (req.method === "GET" && p === "/api/v1/admin/sources") return await adminSources(env);
+      if (req.method === "POST" && p === "/api/v1/admin/sources") return await adminAddSource(req, env);
+      if (req.method === "POST" && p === "/api/v1/admin/source-toggle") return await adminToggleSource(req, env);
+      if (req.method === "GET" && p === "/api/v1/admin/source-cats") return await adminSourceCats(env, url);
+      if (req.method === "GET" && p === "/api/v1/admin/pending-words") return await adminPendingWords(env);
+      if (req.method === "GET" && p === "/api/v1/admin/cat-map") return await adminCatMap(env, url);
+      if (req.method === "POST" && p === "/api/v1/admin/cat-map") return await adminCatMapSave(req, env);
+      if (req.method === "POST" && p === "/api/v1/admin/cat-map/delete") return await adminCatMapDelete(req, env);
 
       return bad("not found", 404);
     } catch (err) {
