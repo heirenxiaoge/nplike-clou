@@ -193,21 +193,37 @@ def read_sids(sql_path: str) -> list[str]:
     return list(seen)
 
 
-def build_sql(rows: list[dict], out_path: str, chunk: int = 200) -> int:
+def build_sql(rows: list[dict], out_path: str, chunk: int = 200, max_bytes: int = 80000) -> int:
+    """把 enrich 行写成 SQL。
+
+    D1 单条 SQL 有 100KB 上限（超了报 `SQLITE_TOOBIG: statement too long`），
+    而简介最长 4000 字、cast 也有几百字，按固定 200 行拼一条必然超。
+    所以这里按**字节数**攒语句：超过 max_bytes 就先 flush 一条。
+    """
     from match import sql_str  # 复用同一套转义
 
     lines = ["PRAGMA foreign_keys = ON;", "DELETE FROM subject_enrich;"]
-    for i in range(0, len(rows), chunk):
-        part = rows[i:i + chunk]
-        vals = ",".join(
-            "(%s,%s,%s,%s,%s,%s)" % (
-                sql_str(r["sid"]), sql_str(r["douban_id"]), sql_str(r["summary"] or None),
-                sql_str(json.dumps(r["cast"], ensure_ascii=False)), r["rating"] if r["rating"] else "NULL",
-                sql_str(time.strftime("%Y-%m-%dT%H:%M:%S")),
-            )
-            for r in part
+    now = time.strftime("%Y-%m-%dT%H:%M:%S")
+    pending: list[str] = []
+    size = 0
+    for r in rows:
+        val = "(%s,%s,%s,%s,%s,%s)" % (
+            sql_str(r["sid"]), sql_str(r["douban_id"]), sql_str(r["summary"] or None),
+            sql_str(json.dumps(r["cast"], ensure_ascii=False)), r["rating"] if r["rating"] else "NULL",
+            sql_str(now),
         )
-        lines.append("INSERT INTO subject_enrich(sid,douban_id,summary,cast_json,rating,updated_at) VALUES " + vals + ";")
+        # +1 是逗号；必须按 **UTF-8 字节** 算，中文一个字 3 字节，
+        # 按字符数算会严重低估（80000 字符 ≈ 200KB，D1 直接 SQLITE_TOOBIG）。
+        nbytes = len(val.encode("utf-8")) + 1
+        if pending and size + nbytes > max_bytes:
+            lines.append("INSERT INTO subject_enrich(sid,douban_id,summary,cast_json,rating,updated_at) VALUES "
+                         + ",".join(pending) + ";")
+            pending, size = [], 0
+        pending.append(val)
+        size += nbytes
+    if pending:
+        lines.append("INSERT INTO subject_enrich(sid,douban_id,summary,cast_json,rating,updated_at) VALUES "
+                     + ",".join(pending) + ";")
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     with open(out_path, "w", encoding="utf-8", newline="\n") as fh:
         fh.write("\n".join(lines) + "\n")

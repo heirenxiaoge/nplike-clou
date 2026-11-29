@@ -206,6 +206,14 @@ def aggregate(raw_items: list[dict], seed: list[dict], seen_at: str = ""):
         area = seed_row.get("area") or pick(areas, "")
         kind = seed_row.get("kind") or pick(kinds, "其他")
         cat = seed_row.get("cat") or pick(cats, "")
+        # 片子的地区定下来之后再校正一次子类：站点常把「地区」和「分类」写矛盾
+        # （例：2010 年大陆年代剧《步步惊心》在最大资源网被归到「泰剧」）。
+        cat = taxonomy.harmonize(kind, cat, area)
+        # 赛事转播常被站点当成电影/动漫上架（「11月28日 26-27赛季NBA常规赛 A VS B」），
+        # 标题是最可靠的信号，聚合时按标题纠回「体育赛事」。
+        if taxonomy.looks_like_sport(title):
+            kind = "体育赛事"
+            cat = taxonomy.sport_cat(title)
         # 备注取最长的：「更新至12集」比「更新至3集」新
         remark = max(remarks, key=len) if remarks else ""
 
@@ -235,6 +243,11 @@ def aggregate(raw_items: list[dict], seed: list[dict], seen_at: str = ""):
             uniq = [v for v in dict.fromkeys(values) if v and v != "其他"]
             if uniq:
                 tags[dim] = uniq
+        # 题材（genre）：站点 vod_class 里的词，按大类白名单过滤（电影的子类已经是题材，
+        # 所以电影只收「子类没有」的那些；剧集/动漫/综艺全收）。见 taxonomy.genre_tags。
+        genre = taxonomy.genre_tags(kind, [r.get("raw_class") or "" for r in rows])
+        if genre:
+            tags["genre"] = genre
 
         lines = []
         for site, row in sorted(by_site.items(), key=lambda kv: -kv[1]["ep_count"]):
@@ -415,9 +428,13 @@ def emit_sql(
         )
 
     # 标准分类标签：同上，默认只补写（DO NOTHING），不按 sid 清空。
+    # 例外：genre 是「按整部片子的题材集合」算的，集合变小（比如换了词表）时旧的
+    # 标签没人删就会一直留在库里，所以题材整维先清掉再写（也就几万行，量可控）。
     if purge_stale:
         for sid in {s["sid"] for s in subjects}:
             chunks.append("DELETE FROM subject_tags WHERE sid=" + sql_str(sid) + ";")
+    if any((s.get("tags") or {}).get("genre") for s in subjects):
+        chunks.append("DELETE FROM subject_tags WHERE dim='genre';")
     tag_rows = 0
     for sub in subjects:
         for dim, values in (sub.get("tags") or {}).items():
@@ -504,6 +521,24 @@ def emit_sql(
         + " FROM subject_tags t JOIN subjects s ON s.sid=t.sid "
         "WHERE t.dim='lang' AND s.has_play=1 AND s.kind<>'' AND s.cat<>'' "
         "GROUP BY s.kind, s.cat, t.val;"
+    )
+
+    # 题材（genre）同样走 subject_tags：``genre=真人秀``、``kind=综艺|genre=真人秀``。
+    # App 的题材行按当前分类去取（不同大类的题材词不一样，电影只收子类没覆盖的那些）。
+    chunks.append(
+        "INSERT INTO facets(combo_key,total,refreshed_at) SELECT "
+        "'genre='||t.val, COUNT(DISTINCT t.sid), "
+        + sql_str(day)
+        + " FROM subject_tags t JOIN subjects s ON s.sid=t.sid "
+        "WHERE t.dim='genre' AND s.has_play=1 GROUP BY t.val;"
+    )
+    chunks.append(
+        "INSERT INTO facets(combo_key,total,refreshed_at) SELECT "
+        "'kind='||s.kind||'|genre='||t.val, COUNT(DISTINCT t.sid), "
+        + sql_str(day)
+        + " FROM subject_tags t JOIN subjects s ON s.sid=t.sid "
+        "WHERE t.dim='genre' AND s.has_play=1 AND s.kind<>'' "
+        "GROUP BY s.kind, t.val;"
     )
 
     # 第 ④ 步：词表没吃下的原始词，累计进 tax_pending，等人工补别名

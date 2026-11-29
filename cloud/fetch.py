@@ -99,7 +99,7 @@ def normalize(site: str, vod: dict, fallback_day: str = "") -> dict | None:
     remarks = (vod.get("vod_remarks") or "").strip()
     day = day_of(vod.get("vod_time") or "") or fallback_day or today()
     # 标准化分类：kind/题材/地区/语言都过一遍范匹配（见 taxonomy.py）
-    tags = taxonomy.tag_vod({**vod, "ep_count": len(eps), "vod_remarks": remarks})
+    tags = taxonomy.tag_vod({**vod, "ep_count": len(eps), "vod_remarks": remarks}, site)
     return {
         "site": site,
         "vod_id": vid,

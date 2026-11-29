@@ -24,7 +24,9 @@ ORDER = [
     ("subjects", re.compile(r"^INSERT INTO subjects", re.I)),
     ("links", re.compile(r"^INSERT INTO links", re.I)),
     ("lines", re.compile(r"^INSERT INTO subject_lines", re.I)),
-    ("tags", re.compile(r"^INSERT INTO subject_tags", re.I)),
+    # 题材重建前要先清掉旧的 genre 标签，这条 DELETE 必须跟 INSERT 落在同一个桶里、
+    # 而且排在 INSERT 之前（按文件顺序执行），否则旧标签清晚了会把新标签一起删掉。
+    ("tags", re.compile(r"^(INSERT INTO subject_tags|DELETE FROM subject_tags)", re.I)),
     ("facets_clear", re.compile(r"^DELETE FROM facets", re.I)),
     ("facets", re.compile(r"^INSERT INTO facets", re.I)),
     ("other", None),

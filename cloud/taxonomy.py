@@ -22,6 +22,8 @@
     t == {"kind": "电影", "cat": "动作片", "areas": ["美国"], "langs": ["英语"]}
 """
 
+import json
+import os
 import re
 
 # ---------------------------------------------------------------- 标准词表
@@ -220,6 +222,133 @@ AREA_TO_DRAMA = {
     "韩国": "韩国剧", "日本": "日本剧", "泰国": "泰剧",
 }
 
+# 剧集子类 → 它该在的地区。站点经常把「地区」和「分类」写矛盾（例：2010 年大陆年代剧
+# 《步步惊心》在最大资源网被归到「泰剧」），这时以地区为准把子类纠正回来，
+# 否则 App 里「国产剧」筛不到它、反而出现在「泰剧」里。
+CAT_AREAS = {
+    "国产剧": {"中国大陆", "大陆"},
+    "香港剧": {"中国香港", "香港"},
+    "台湾剧": {"中国台湾", "台湾"},
+    "日本剧": {"日本"},
+    "韩国剧": {"韩国"},
+    "泰剧": {"泰国"},
+    "欧美剧": {"美国", "欧美", "英国", "法国", "加拿大", "德国", "西班牙", "意大利"},
+}
+
+
+def _harmonize_drama(cat: str, area: str) -> str:
+    """剧集子类与地区矛盾时以地区为准；地区不在词表里时按「是否中国」归到海外剧/国产剧。"""
+    allowed = CAT_AREAS.get(cat)
+    if not allowed or not area or area in allowed:
+        return cat
+    mapped = AREA_TO_DRAMA.get(area)
+    if mapped:
+        return mapped
+    return "国产剧" if area in ("中国大陆", "大陆") else "海外剧"
+
+
+def harmonize(kind: str, cat: str, area: str) -> str:
+    """聚合阶段的最后一道校正（片子的 kind/cat/area 都已定下来之后调用）。
+
+    单条线路打标时 area 常常是空的（站点把地区放在另一个字段），所以分类矛盾只能在
+    聚合完、拿到整部片子的地区之后再纠正。
+    """
+    if not cat:
+        return cat
+    if kind == "剧集":
+        return _harmonize_drama(cat, area)
+    return cat
+
+
+# ------------------------------------------------------- 赛事转播（标题级纠偏）
+# 站点把赛事转播当成电影/动漫上架，type_name 给的是「电影」，分类字段甚至空着，例如
+#   「11月28日 26-27赛季NBA常规赛 热火VS尼克斯」「11月28日 26-27赛季英超第12轮 …VS…」
+# 这类片子的标题本身就带强信号（赛季 + VS、或联赛名），聚合时按标题纠一次最可靠。
+_SPORT_LEAGUE = (
+    "NBA", "CBA", "英超", "西甲", "意甲", "德甲", "法甲", "中超", "欧冠", "亚冠",
+    "世界杯", "亚洲杯", "欧洲杯", "斯诺克", "台球", "网球", "温网", "美网", "LPL",
+    "季前赛", "季后赛", "全明星",
+)
+# 「赛季 + 对阵」这两条同时出现，基本可以确定是比赛而不是影视作品
+_SPORT_PAIR_RE = re.compile(r"赛季|常规赛|季后赛|季前赛|第\s*\d+\s*轮")
+
+
+def looks_like_sport(title: str) -> bool:
+    """标题是不是一场比赛（而不是影视作品）。"""
+    if not title:
+        return False
+    # 中文紧贴 VS 时 \b 不成立（火VS尼 里 V 前后都是 \w），所以直接大写后找子串
+    if "VS" not in title.upper():
+        return False
+    if _SPORT_PAIR_RE.search(title):
+        return True
+    return any(league.lower() in title.lower() for league in _SPORT_LEAGUE)
+
+
+def sport_cat(title: str) -> str:
+    """比赛标题 → 体育赛事子类（词表：篮球/足球/台球/网球/LPL/其他赛事）。"""
+    t = title or ""
+    if any(k in t for k in ("NBA", "CBA", "篮球", "男篮", "女篮")):
+        return "篮球"
+    if any(k in t for k in ("英超", "西甲", "意甲", "德甲", "法甲", "中超", "欧冠", "亚冠", "足球", "世预赛")):
+        return "足球"
+    if any(k in t for k in ("网球", "温网", "美网", "法网", "ATP", "WTA")):
+        return "网球"
+    if any(k in t for k in ("斯诺克", "台球", "桌球")):
+        return "台球"
+    if any(k in t for k in ("LPL", "KPL", "英雄联盟", "王者荣耀")):
+        return "LPL"
+    return "其他赛事"
+
+
+# ------------------------------------------------------------------ 题材（genre）
+# 站点 vod_class 里的题材词，单独做成 subject_tags.dim='genre'，App 筛选栏第五行「题材」。
+#
+# 只收「子类没覆盖」的词：电影的子类本身就是题材（动作片/剧情片/悬疑片…），要是这里
+# 再来一份「动作/剧情/悬疑」，筛选栏就会出现两排意思一样、数字还不一样的按钮。
+# 剧集/动漫/综艺的子类是地区桶（国产剧/日韩综艺…），题材词才有信息量，所以这几类全收。
+GENRE_EXTRA = (
+    "真人秀", "同性", "冒险", "历史", "音乐", "传记", "运动", "短片",
+    "武侠", "儿童", "脱口秀", "歌舞", "青春", "西部", "访谈", "校园",
+    "戏曲", "情色",
+)
+# 剧情/喜剧/爱情 这些在电影里等于子类，但在剧集/动漫里没有地方显示，所以按大类区分
+GENRE_PLOT = ("剧情", "喜剧", "爱情", "动作", "惊悚", "犯罪", "恐怖", "悬疑", "科幻", "家庭")
+
+GENRE_BY_KIND: dict[str, set[str]] = {
+    "电影": {g for g in GENRE_EXTRA if g not in ("真人秀", "脱口秀", "访谈")},
+    "剧集": set(GENRE_EXTRA) | set(GENRE_PLOT),
+    "动漫": set(GENRE_EXTRA) | set(GENRE_PLOT) | {"热血", "治愈", "搞笑", "奇幻", "机甲"},
+    "综艺": {"真人秀", "脱口秀", "访谈", "音乐", "歌舞", "儿童", "喜剧", "纪实", "美食"},
+    "伦理片": {"情色"},
+}
+
+# 站点常见写法归一
+GENRE_ALIAS = {
+    "惊竦": "惊悚", "惊栗": "惊悚", "记录": "纪录片", "纪实": "纪实",
+    "脱口秀": "脱口秀", "真人骚": "真人秀", "综艺秀": "真人秀",
+    "BL": "同性", "耽美": "同性", "百合": "同性",
+}
+
+
+def genre_tags(kind: str, raw_classes) -> list[str]:
+    """从站点题材词（vod_class）里挑出这部片子的题材标签。
+
+    `raw_classes` 是若干条原始字符串（同一部片子在 7 个站各有各的题材串），
+    逗号/斜杠/顿号分隔，取并集后按大类白名单过滤。
+    """
+    allowed = GENRE_BY_KIND.get(kind)
+    if not allowed:
+        return []
+    out: list[str] = []
+    for raw in raw_classes:
+        for tok in _tokens(raw or ""):
+            tok = GENRE_ALIAS.get(tok, tok)
+            if tok in allowed and tok not in out:
+                out.append(tok)
+    return out
+
+
 # 地区 → 动漫子类（type_name 只给「动漫」时兜底）
 AREA_TO_ANIME = {
     "中国大陆": "国产动漫", "中国台湾": "港台动漫", "中国香港": "港台动漫",
@@ -250,6 +379,22 @@ SHORT_TO_CAT = {
     "悬疑": "脑洞悬疑", "脑洞": "脑洞悬疑",
     "AI": "AI短剧", "ai": "AI短剧",
 }
+
+# ---------------------------------------------------------------- 子类反查：子类名 → 大类
+# 新加的资源站常常把「子类」当「大类」用（整站只有一个分类叫「女频恋爱」）。
+# 这类词不用改词表，直接反查回它所属的大类即可（用户 2026-11-27 定的规则 3）。
+
+
+def _cat_index() -> dict[str, str]:
+    idx: dict[str, str] = {}
+    for kind, cats in CAT.items():
+        for cat in cats:
+            if cat and cat not in idx:
+                idx[cat] = kind
+    return idx
+
+
+CAT_TO_KIND = _cat_index()
 
 # ---------------------------------------------------------------- 地区/语言别名
 
@@ -330,8 +475,16 @@ def _refine(pair, tname: str, vod_class: str, area: str):
     多数站只写「电视剧/动漫」。这些不补子类，App 里点大类进去会看到一堆没归类的东西。
     """
     kind, cat = pair
+    # 规则 4（影片层）：新源常把题材词放在 vod_class 里，而 type 只是个更宽的地区桶
+    # （如 type=大陆综艺、class=真人秀）。只要这个词是自动接线新登记的子类，
+    # 就用它当子类——「更具体的题材」优先于「更宽的地区桶」。
+    if kind and AUTO_CATS:
+        for tok in _tokens(vod_class):
+            tok = _clean(tok)
+            if tok in AUTO_CATS and tok in CAT.get(kind, ()):
+                return (kind, tok)
     if cat:
-        return (kind, cat)
+        return (kind, _harmonize_drama(cat, area)) if kind == "剧集" else (kind, cat)
     if kind == "电影":
         for tok in _tokens(vod_class, tname):
             hit = GENRE_TO_CAT.get(_clean(tok))
@@ -357,13 +510,16 @@ def _refine(pair, tname: str, vod_class: str, area: str):
             if hit:
                 cat = hit
                 break
+    if kind == "剧集":
+        cat = _harmonize_drama(cat, area)
     return (kind, cat)
 
 
-def class_of(type_name: str = "", vod_class: str = "", area: str = "", ep_count: int = 0):
+def class_of(type_name: str = "", vod_class: str = "", area: str = "", ep_count: int = 0, site: str = ""):
     """源站分类字段 → (kind, cat)；返回 None 表示这条不是影片（资讯类），应丢弃。
 
     优先级：
+      0. 人工接线命中（按 site 精确匹配）——用户在 App 里接的线最大；
       1. type_name 精确命中 SRC_CLASS（覆盖 7 站绝大多数条目）；
       2. vod_class 里任意词命中 SRC_CLASS；
       3. 按大类兜底：type_name 说「电影」就用 vod_class 的题材猜子类，
@@ -371,6 +527,14 @@ def class_of(type_name: str = "", vod_class: str = "", area: str = "", ep_count:
       4. 都猜不出 → (kind, "") 并把原词记进 GUESSED，最后给用户看。
     """
     tname = _clean(type_name)
+    if site and SITE_MAP:
+        hit_manual = SITE_MAP.get((site, tname))
+        if hit_manual:
+            return hit_manual
+        for tok in _tokens(vod_class):
+            hit_manual = SITE_MAP.get((site, _clean(tok)))
+            if hit_manual:
+                return hit_manual
     if tname in DROP_CLASS:
         return None
     hit = SRC_CLASS.get(tname)
@@ -384,12 +548,18 @@ def class_of(type_name: str = "", vod_class: str = "", area: str = "", ep_count:
             if tname in SRC_CLASS:
                 return _refine(SRC_CLASS[tname], tname, vod_class, area)
 
+    # 规则 3：新源把子类名当大类用 → 直接归到那个子类
+    if tname in CAT_TO_KIND:
+        return (CAT_TO_KIND[tname], tname)
+
     for tok in _tokens(vod_class):
         tok = _clean(tok)
         if tok in DROP_CLASS:
             continue
         if tok in SRC_CLASS:
             return _refine(SRC_CLASS[tok], tname, vod_class, area)
+        if tok in CAT_TO_KIND:
+            return (CAT_TO_KIND[tok], tok)
 
     # ---- 兜底：先定大类，再猜子类
     kind = ""
@@ -425,7 +595,11 @@ def class_of(type_name: str = "", vod_class: str = "", area: str = "", ep_count:
 
 
 def unknown_class(type_name: str = "", vod_class: str = "") -> list[str]:
-    """返回这条里完全没认出来的原始分类词（给未覆盖清单用）。"""
+    """返回这条里完全没认出来的原始分类词（给未覆盖清单用）。
+
+    「认识」的判定必须覆盖所有映射表，否则会把已经能归类的词反复报成未命中：
+    SRC_CLASS / GENRE_TO_CAT / ALIAS_AREA / SHORT_TO_CAT / CAT_TO_KIND。
+    """
     out = []
     for raw in (type_name, vod_class):
         for tok in _tokens(raw):
@@ -433,6 +607,8 @@ def unknown_class(type_name: str = "", vod_class: str = "") -> list[str]:
             if not tok or tok in DROP_CLASS:
                 continue
             if tok in SRC_CLASS or tok in GENRE_TO_CAT or tok in ALIAS_AREA:
+                continue
+            if tok in SHORT_TO_CAT or tok in CAT_TO_KIND:
                 continue
             if any(tok == k or tok.startswith(k) for k in KIND):
                 continue
@@ -471,9 +647,10 @@ def map_langs(vod_lang=""):
     return _uniq(langs)
 
 
-def tag_vod(vod):
+def tag_vod(vod, site: str = ""):
     """苹果 CMS 的原始 vod dict → 标准标签。
 
+    site 传进来才能用上 App 里手工接的线（同一分类词在不同站可以归到不同子类）。
     返回 {"kind": 单个值, "cat": 单个值, "areas": [...], "langs": [...]}；
     kind 为 None 表示「资讯」这类应丢弃的条目。
     """
@@ -485,7 +662,7 @@ def tag_vod(vod):
     vod_class = str(vod.get("vod_class") or "")
     type_name = str(vod.get("type_name") or "")
     areas = map_areas(str(vod.get("vod_area") or ""), type_name, vod_class)
-    kind_cat = class_of(type_name, vod_class, areas[0] if areas else "", ep_count)
+    kind_cat = class_of(type_name, vod_class, areas[0] if areas else "", ep_count, site)
     if kind_cat is None:
         return {"kind": None, "cat": "", "areas": areas, "langs": map_langs(str(vod.get("vod_lang") or ""))}
     kind, cat = kind_cat
@@ -507,8 +684,91 @@ def vocab():
     }
 
 
+# ---------------------------------------------------------------- 自动词表（增量加源）
+# 用户 2026-11-27 定的规则：
+#   1. 大类永远不加，只有 KIND 里这 10 个；
+#   2. 新源的「大类」在现有大类/子类里都没有 → 只报告，不自动入库（见 tax_auto.py 报告）；
+#   3. 新源的「大类」等于现有某个子类名 → 直接归到那个子类（CAT_TO_KIND 已处理）；
+#   4. 新源的「子类」现有词表里没有 → 追加到它所属大类下，写进本文件的 json。
+AUTO_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "out", "taxonomy_auto.json")
+# 自动接线登记过的子类名（不含手写词表）——只有这些词才允许「题材优先于地区桶」。
+AUTO_CATS: set[str] = set()
+
+# 人工接线：(源站 key, 该站自己的分类词) -> (kind, cat)。
+# 来源是 App「设置 → 数据源」里手动接的线，由 sync_from_worker.py 落成本地 json。
+# 它比任何自动规则都优先，也是唯一能区分「A 站的玄幻是电影、B 站的玄幻是动漫」的机制。
+MAP_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "out", "taxonomy_map.json")
+SITE_MAP: dict[tuple[str, str], tuple[str, str]] = {}
+
+
+def apply_map(path: str = "") -> int:
+    """把 out/taxonomy_map.json 读进来；返回生效的接线条数。"""
+    target = path or MAP_PATH
+    if not target or not os.path.exists(target):
+        return 0
+    try:
+        with open(target, encoding="utf-8") as f:
+            data = json.load(f) or {}
+    except Exception:
+        return 0
+    n = 0
+    for row in data.get("map") or []:
+        if not isinstance(row, dict):
+            continue
+        site = str(row.get("site") or "").strip()
+        raw = str(row.get("raw") or "").strip()
+        kind = str(row.get("kind") or "").strip()
+        cat = str(row.get("cat") or "").strip()
+        if not site or not raw or kind not in KIND or not cat or cat in KIND:
+            continue
+        SITE_MAP[(site, raw)] = (kind, cat)
+        if cat not in CAT.setdefault(kind, []):
+            CAT[kind].append(cat)
+        AUTO_CATS.add(cat)
+        n += 1
+    _rebuild_cat_index()
+    return n
+
+
+def _rebuild_cat_index() -> None:
+    global CAT_TO_KIND
+    CAT_TO_KIND = _cat_index()
+
+
+def apply_auto(path: str = "") -> list[str]:
+    """把 out/taxonomy_auto.json 合并进 SRC_CLASS / CAT；返回新增的子类（形如「短剧›豪门虐恋」）。"""
+    target = path or AUTO_PATH
+    added: list[str] = []
+    if not target or not os.path.exists(target):
+        return added
+    try:
+        with open(target, encoding="utf-8") as f:
+            data = json.load(f) or {}
+    except Exception:
+        return added
+    for raw, pair in (data.get("class") or {}).items():
+        try:
+            kind, cat = pair
+        except (TypeError, ValueError):
+            continue
+        raw, kind, cat = str(raw).strip(), str(kind).strip(), str(cat).strip()
+        if not raw or kind not in KIND or not cat or cat in KIND:
+            continue
+        if raw not in SRC_CLASS:
+            SRC_CLASS[raw] = (kind, cat)
+        if cat not in CAT.setdefault(kind, []):
+            CAT[kind].append(cat)
+            added.append(f"{kind}›{cat}")
+        AUTO_CATS.add(cat)
+    _rebuild_cat_index()
+    return added
+
+
+apply_auto()
+apply_map()
+
+
 if __name__ == "__main__":
-    import json
     import sys
 
     if "--selftest" in sys.argv:
