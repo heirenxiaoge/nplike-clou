@@ -1,20 +1,20 @@
 [
   {
-    "key": "wujin",
-    "name": "无尽资源",
-    "api": "https://api.wujinapi.net/api.php/provide/vod",
+    "key": "hhzy",
+    "name": "豪华资源",
+    "api": "https://hhzyapi.com/api.php/provide/vod/",
     "enabled": true
   },
   {
-    "key": "zuidazy",
-    "name": "最大资源",
-    "api": "http://zuidazy.me/api.php/provide/vod",
+    "key": "jisu",
+    "name": "极速资源",
+    "api": "https://jszyapi.com/api.php/provide/vod",
     "enabled": true
   },
   {
-    "key": "yinghua",
-    "name": "樱花资源",
-    "api": "https://api.apiyhzy.com/api.php/provide/vod",
+    "key": "maotai",
+    "name": "茅台资源",
+    "api": "https://caiji.maotaizy.cc/api.php/provide/vod",
     "enabled": true
   },
   {
@@ -30,15 +30,21 @@
     "enabled": true
   },
   {
-    "key": "maotai",
-    "name": "茅台资源",
-    "api": "https://caiji.maotaizy.cc/api.php/provide/vod",
+    "key": "wujin",
+    "name": "无尽资源",
+    "api": "https://api.wujinapi.net/api.php/provide/vod",
     "enabled": true
   },
   {
-    "key": "jisu",
-    "name": "极速资源",
-    "api": "https://jszyapi.com/api.php/provide/vod",
+    "key": "yinghua",
+    "name": "樱花资源",
+    "api": "https://api.apiyhzy.com/api.php/provide/vod",
+    "enabled": true
+  },
+  {
+    "key": "zuidazy",
+    "name": "最大资源",
+    "api": "http://zuidazy.me/api.php/provide/vod",
     "enabled": true
   },
   {
