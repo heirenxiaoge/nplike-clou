@@ -13,10 +13,10 @@ name: catalog-sync
 #   CLOUDFLARE_ACCOUNT_ID  —— b11b5b7deeaeb924237023a71f553307
 #   AMJ_PROXIES（可选）     —— 爱美剧撞墙时轮换出口，格式见 cloud/amj.py
 on:
-  # 2026-11-27 起暂时只留手动：11-28/29/30 还有三天全量灌库，每天的额度（10 万行）要留给它。
-  # 12 月 1 日后再把下面两行放开：
-  # schedule:
-  #   - cron: "30 18 * * *"
+  # 每日增量：窗口 72 小时、不扫 stale（stale 由每月的 catalog-full 负责）。
+  # 2026-12-01 起放开；之前 11-28/29/30 三天全量灌库要占当天的 10 万行写入额度。
+  schedule:
+    - cron: "30 18 * * *"
   workflow_dispatch:
     inputs:
       window:
@@ -89,6 +89,21 @@ jobs:
           if [ "$FULL" = "1" ]; then ARGS="$ARGS --full"; fi
           if [ -n "$SITES" ]; then ARGS="$ARGS --sites $SITES"; fi
           python fetch.py $ARGS
+
+      # 抓取结果少于 300 条就直接失败：宁可今天不更新，也别让一次「全站 502」把
+      # subjects 的 has_play 重算成 0（2026-11-28 就吃过一次 stale 误判的亏）。
+      - name: Sanity check fetch
+        working-directory: cloud
+        run: |
+          python - <<'PY'
+          import json, sys
+          d = json.load(open("out/raw.json", encoding="utf-8"))
+          n = len(d.get("items") or [])
+          sites = sorted({r.get("site") for r in (d.get("items") or []) if r.get("site")})
+          print(f"抓到 {n} 条，站点 {sites}")
+          if n < 300:
+              sys.exit(f"抓取条数过少（{n}），中止，避免把库灌坏")
+          PY
 
       - name: Match & emit SQL
         working-directory: cloud
