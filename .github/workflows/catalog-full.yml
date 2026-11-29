@@ -65,6 +65,7 @@ jobs:
       SITES: ${{ github.event.inputs.sites || '' }}
       FULL: ${{ github.event.inputs.full == 'true' && '1' || '0' }}
       APPLY: ${{ github.event.inputs.apply != 'false' && '1' || '0' }}
+      SKIP_FACETS: '0'   # 每月全量必须重建分面
       ENRICH: ${{ github.event.inputs.enrich == 'true' && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
@@ -147,12 +148,14 @@ jobs:
             --out out/enrich_cms.jsonl --sql-out out/enrich.sql
           python load_remote.py --sql out/enrich.sql
 
+      # 轻量自检：不扫全表（COUNT(*) 一次要读几万到十几万行，D1 免费读额度 500 万/天）
       - name: Self-check
         if: env.APPLY == '1'
         working-directory: cloud/worker
         run: |
           npx --yes wrangler@4 d1 execute nplike --remote --yes --json \
-            --command="SELECT (SELECT COUNT(*) FROM subjects) subjects, (SELECT COUNT(*) FROM subjects WHERE has_play=1) playable, (SELECT COUNT(*) FROM links) links, (SELECT COUNT(*) FROM subject_lines) lines"
+            --command="SELECT (SELECT total FROM facets WHERE combo_key='all') subjects_all, (SELECT COUNT(*) FROM facets) facet_rows"
+          curl -s -o /dev/null -w 'health %{http_code}\n' "https://api.zezege.top/api/v1/health"
 
       - name: Upload artifacts
         if: always()

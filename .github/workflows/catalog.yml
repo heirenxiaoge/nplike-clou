@@ -46,6 +46,11 @@ on:
         type: boolean
         required: false
         default: false
+      skip_facets:
+        description: "跳过分面重建（默认 true）。分面重建要扫 15 遍 4 万行 subjects，很吃 D1 读额度；只有改了词表/分类规则时才设 false"
+        type: boolean
+        required: false
+        default: true
 
 concurrency:
   group: catalog-sync
@@ -64,6 +69,7 @@ jobs:
       SITES: ${{ github.event.inputs.sites || '' }}
       FULL: ${{ github.event.inputs.full == 'true' && '1' || '0' }}
       APPLY: ${{ github.event.inputs.apply != 'false' && '1' || '0' }}
+      SKIP_FACETS: ${{ github.event.inputs.skip_facets == 'false' && '0' || '1' }}
       ENRICH: ${{ github.event.inputs.enrich == 'true' && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
@@ -124,12 +130,19 @@ jobs:
 
       # 顺序不能换：subjects/tags 先立条目，links 决定 has_play，other 里是 stale + has_play 重算，
       # facets 依赖重算后的 has_play，lines 是详情页分集明细（最后、也最大）。
+      # 每日增量默认**不重建 facets**（SKIP_FACETS=1）：重建要跑 15 条 GROUP BY，
+      # 每条扫 4 万多行 subjects，一次约 60 万行读，天天跑会把 D1 每天 500 万行的读额度耗掉一大截。
+      # 分面每月由 catalog-full 重建一次；改了词表/分类规则时手动 dispatch 一次并关掉 SKIP_FACETS。
       - name: Apply to D1
         if: env.APPLY == '1'
         working-directory: cloud
         run: |
           set -e
           for b in subjects tags links other facets_clear facets lines; do
+            if [ "$SKIP_FACETS" = "1" ] && { [ "$b" = "facets" ] || [ "$b" = "facets_clear" ]; }; then
+              echo "跳过 $b（每日增量不重建分面）"
+              continue
+            fi
             f="out/split/upsert.$b.sql"
             if [ ! -s "$f" ]; then echo "跳过 $b（无语句）"; continue; fi
             echo "=== 灌 $b ==="
@@ -144,12 +157,14 @@ jobs:
             --out out/enrich_cms.jsonl --sql-out out/enrich.sql
           python load_remote.py --sql out/enrich.sql
 
+      # 轻量自检：不扫全表（COUNT(*) 一次要读几万到十几万行，D1 免费读额度 500 万/天）
       - name: Self-check
         if: env.APPLY == '1'
         working-directory: cloud/worker
         run: |
           npx --yes wrangler@4 d1 execute nplike --remote --yes --json \
-            --command="SELECT (SELECT COUNT(*) FROM subjects) subjects, (SELECT COUNT(*) FROM subjects WHERE has_play=1) playable, (SELECT COUNT(*) FROM links) links, (SELECT COUNT(*) FROM subject_lines) lines"
+            --command="SELECT (SELECT total FROM facets WHERE combo_key='all') subjects_all, (SELECT COUNT(*) FROM facets) facet_rows"
+          curl -s -o /dev/null -w 'health %{http_code}\n' "https://api.zezege.top/api/v1/health"
 
       - name: Upload artifacts
         if: always()
