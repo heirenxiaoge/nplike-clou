@@ -337,6 +337,7 @@ def emit_sql(
     out_path: str,
     stale_days: int = 180,
     purge_stale: bool = False,
+    reset_genre_tags: bool = False,
 ) -> None:
     stamp = now_iso()
     day = today()
@@ -429,11 +430,13 @@ def emit_sql(
 
     # 标准分类标签：同上，默认只补写（DO NOTHING），不按 sid 清空。
     # 例外：genre 是「按整部片子的题材集合」算的，集合变小（比如换了词表）时旧的
-    # 标签没人删就会一直留在库里，所以题材整维先清掉再写（也就几万行，量可控）。
+    # 标签没人删就会一直留在库里，所以整维清零只在「跑全量」时做（--reset-genre-tags）。
+    # 每日增量只抓 72 小时，如果也清整维，就会把没被这次抓到的几万条题材全删掉
+    # —— 2026-11-29 的 CI 就这么把 6,721 条题材打成了 540 条。
     if purge_stale:
         for sid in {s["sid"] for s in subjects}:
             chunks.append("DELETE FROM subject_tags WHERE sid=" + sql_str(sid) + ";")
-    if any((s.get("tags") or {}).get("genre") for s in subjects):
+    if reset_genre_tags and any((s.get("tags") or {}).get("genre") for s in subjects):
         chunks.append("DELETE FROM subject_tags WHERE dim='genre';")
     tag_rows = 0
     for sub in subjects:
@@ -584,6 +587,12 @@ def main() -> int:
         action="store_true",
         help="按 sid 清空 subject_lines / subject_tags 再写（干净但费 D1 写入额度，全量刷新时慎用）",
     )
+    ap.add_argument(
+        "--reset-genre-tags",
+        action="store_true",
+        help="整维清空 subject_tags 的 genre 再写。只在全量跑（窗口覆盖整个库）时用；"
+        "每日增量用了会把没抓到的几万条题材全删掉",
+    )
     args = ap.parse_args()
 
     if not os.path.exists(args.raw):
@@ -620,7 +629,15 @@ def main() -> int:
         f"pending {len(pending)} 条，分集分块 {len(line_rows)} 行"
     )
 
-    emit_sql(subjects, links, line_rows, args.out, stale_days=stale_days, purge_stale=args.purge_stale)
+    emit_sql(
+        subjects,
+        links,
+        line_rows,
+        args.out,
+        stale_days=stale_days,
+        purge_stale=args.purge_stale,
+        reset_genre_tags=args.reset_genre_tags,
+    )
 
     # 第 ④ 步产物：出现次数够多的未命中词，人工确认后再往 taxonomy.py 的 ALIAS_* 里补
     new_terms = sorted(

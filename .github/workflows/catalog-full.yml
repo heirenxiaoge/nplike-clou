@@ -109,8 +109,10 @@ jobs:
       - name: Match & emit SQL
         working-directory: cloud
         run: |
+          # 全量才允许整维清空题材标签（每日增量绝不能带这个参数：
+          # 只抓 72 小时却清整维，会把没抓到的几万条题材全删掉）
           python match.py --raw out/raw.json --out out/upsert.sql \
-            --pending out/pending.jsonl --stale-days "$STALE_DAYS"
+            --pending out/pending.jsonl --stale-days "$STALE_DAYS" --reset-genre-tags
 
       - name: Split into buckets
         working-directory: cloud
