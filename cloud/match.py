@@ -492,6 +492,8 @@ def emit_sql(
     )
     # 组合维度走白名单：facets.combo_key 是主键，重复组合会撞键，必须一维一桶地列全。
     # 覆盖 App 筛选栏的联动：分类(kind) → 子类(cat) → 地区/年份，另一个维度 lang 在 subject_tags 里。
+    # 注意：key 里用 COALESCE(col,'')，GROUP BY 必须用同一个表达式 —— 否则 NULL 和 '' 会分成两组、
+    # 拼出两个相同的 combo_key，撞主键（2026-11-30 实测踩过）。空值维度（没子类/没地区/没年份）直接不产桶。
     for cols in [
         "kind", "cat", "area", "year",
         "kind, cat", "kind, area", "kind, year",
@@ -499,13 +501,17 @@ def emit_sql(
     ]:
         names = [c.strip() for c in cols.split(",")]
         key_expr = "||'|'||".join(f"'{c}='||COALESCE({c},'')" for c in names)
+        group_expr = ", ".join(f"COALESCE({c},'')" for c in names)
+        guard = "".join(f" AND COALESCE({c},'')<>''" for c in names if c != "kind")
         chunks.append(
             "INSERT INTO facets(combo_key,total,refreshed_at) SELECT "
             + key_expr
             + ", COUNT(*), "
             + sql_str(day)
-            + " FROM subjects WHERE has_play=1 GROUP BY "
-            + cols
+            + " FROM subjects WHERE has_play=1"
+            + guard
+            + " GROUP BY "
+            + group_expr
             + ";"
         )
     # 语言走 subject_tags（多值表，subjects 上没有这一列可 GROUP BY）
