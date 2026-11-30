@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
 import re
@@ -483,84 +484,79 @@ def emit_sql(
         "SELECT 1 FROM links l WHERE l.sid = subjects.sid AND l.status='approved');"
     )
 
-    # 分面整表重建：几百行，成本可忽略
+    # 分面整表重建：**全部在本地算完再 INSERT VALUES**。
+    # 以前是 15 条 `INSERT ... SELECT ... GROUP BY`，每次重建要把 subjects 扫十几遍
+    # （实测 1.7M 行读/次，占免费版 500 万行读额度的三分之一，两次就把当天额度打光）。
+    # 这些数字本来就在内存里（subjects/links/tags），Python 一次遍历就够，读额度归零。
     chunks.append("DELETE FROM facets;")
-    chunks.append(
-        "INSERT INTO facets(combo_key,total,refreshed_at) SELECT 'all', COUNT(*), "
-        + sql_str(day)
-        + " FROM subjects WHERE has_play=1;"
-    )
-    # 组合维度走白名单：facets.combo_key 是主键，重复组合会撞键，必须一维一桶地列全。
-    # 覆盖 App 筛选栏的联动：分类(kind) → 子类(cat) → 地区/年份，另一个维度 lang 在 subject_tags 里。
-    # 注意：key 里用 COALESCE(col,'')，GROUP BY 必须用同一个表达式 —— 否则 NULL 和 '' 会分成两组、
-    # 拼出两个相同的 combo_key，撞主键（2026-11-30 实测踩过）。空值维度（没子类/没地区/没年份）直接不产桶。
-    for cols in [
-        "kind", "cat", "area", "year",
-        "kind, cat", "kind, area", "kind, year",
-        "kind, cat, area", "kind, cat, year",
-    ]:
-        names = [c.strip() for c in cols.split(",")]
-        key_expr = "||'|'||".join(f"'{c}='||COALESCE({c},'')" for c in names)
-        group_expr = ", ".join(f"COALESCE({c},'')" for c in names)
-        guard = "".join(f" AND COALESCE({c},'')<>''" for c in names if c != "kind")
-        chunks.append(
-            "INSERT INTO facets(combo_key,total,refreshed_at) SELECT "
-            + key_expr
-            + ", COUNT(*), "
-            + sql_str(day)
-            + " FROM subjects WHERE has_play=1"
-            + guard
-            + " GROUP BY "
-            + group_expr
-            + ";"
+
+    # 「可播」判定要跟 links 的 stale 规则一致：窗口外的线路不算
+    cutoff = (datetime.date.today() - datetime.timedelta(days=int(stale_days))).isoformat()
+    # 注意：aggregate() 产出的 link 还没有 status 字段（落库时统一写 'approved'），
+    # 所以这里只按 last_seen_at 判窗口，不判 status。
+    playable_sids = {
+        link["sid"]
+        for link in links
+        if (link.get("last_seen_at") or "")[:10] >= cutoff
+    }
+
+    facet_counts: Counter = Counter()
+    for sub in subjects:
+        sid = sub["sid"]
+        if sid not in playable_sids:
+            continue
+        kind = (sub.get("kind") or "").strip()
+        cat = (sub.get("cat") or "").strip()
+        area = (sub.get("area") or "").strip()
+        year = (sub.get("year") or "").strip()
+        facet_counts["all"] += 1
+        if kind:
+            facet_counts["kind=" + kind] += 1
+        if cat:
+            facet_counts["cat=" + cat] += 1
+        if area:
+            facet_counts["area=" + area] += 1
+        if year:
+            facet_counts["year=" + year] += 1
+        if kind and cat:
+            facet_counts[f"kind={kind}|cat={cat}"] += 1
+            if area:
+                facet_counts[f"kind={kind}|cat={cat}|area={area}"] += 1
+            if year:
+                facet_counts[f"kind={kind}|cat={cat}|year={year}"] += 1
+        if kind and area:
+            facet_counts[f"kind={kind}|area={area}"] += 1
+        if kind and year:
+            facet_counts[f"kind={kind}|year={year}"] += 1
+        tags = sub.get("tags") or {}
+        for val in tags.get("lang") or []:
+            val = (val or "").strip()
+            if not val:
+                continue
+            facet_counts["lang=" + val] += 1
+            if kind:
+                facet_counts[f"kind={kind}|lang={val}"] += 1
+                if cat:
+                    facet_counts[f"kind={kind}|cat={cat}|lang={val}"] += 1
+        for val in tags.get("genre") or []:
+            val = (val or "").strip()
+            if not val:
+                continue
+            facet_counts["genre=" + val] += 1
+            if kind:
+                facet_counts[f"kind={kind}|genre={val}"] += 1
+
+    # 每 200 个桶一条 INSERT，避开 D1 单语句 100KB 上限
+    facet_items = sorted(facet_counts.items())
+    for i in range(0, len(facet_items), 200):
+        part = facet_items[i : i + 200]
+        values = ",".join(
+            "(" + sql_str(key) + "," + str(val) + "," + sql_str(day) + ")" for key, val in part
         )
-    # 语言走 subject_tags（多值表，subjects 上没有这一列可 GROUP BY）
-    chunks.append(
-        "INSERT INTO facets(combo_key,total,refreshed_at) SELECT "
-        "'lang='||t.val, COUNT(DISTINCT t.sid), "
-        + sql_str(day)
-        + " FROM subject_tags t JOIN subjects s ON s.sid=t.sid "
-        "WHERE t.dim='lang' AND s.has_play=1 GROUP BY t.val;"
-    )
-
-    # 分类联动：每个 kind 下的语言各自成桶，combo_key 形如 "kind=电影|lang=国语"。
-    # 子类维度的联动已经在上面用 subjects.cat 的组合算过了，这里只补语言。
-    chunks.append(
-        "INSERT INTO facets(combo_key,total,refreshed_at) SELECT "
-        "'kind='||s.kind||'|lang='||t.val, COUNT(DISTINCT t.sid), "
-        + sql_str(day)
-        + " FROM subject_tags t JOIN subjects s ON s.sid=t.sid "
-        "WHERE t.dim='lang' AND s.has_play=1 AND s.kind<>'' "
-        "GROUP BY s.kind, t.val;"
-    )
-
-    # 子类 + 语言：点了「动漫 › 日韩动漫」后语言桶要跟着收窄
-    chunks.append(
-        "INSERT INTO facets(combo_key,total,refreshed_at) SELECT "
-        "'kind='||s.kind||'|cat='||s.cat||'|lang='||t.val, COUNT(DISTINCT t.sid), "
-        + sql_str(day)
-        + " FROM subject_tags t JOIN subjects s ON s.sid=t.sid "
-        "WHERE t.dim='lang' AND s.has_play=1 AND s.kind<>'' AND s.cat<>'' "
-        "GROUP BY s.kind, s.cat, t.val;"
-    )
-
-    # 题材（genre）同样走 subject_tags：``genre=真人秀``、``kind=综艺|genre=真人秀``。
-    # App 的题材行按当前分类去取（不同大类的题材词不一样，电影只收子类没覆盖的那些）。
-    chunks.append(
-        "INSERT INTO facets(combo_key,total,refreshed_at) SELECT "
-        "'genre='||t.val, COUNT(DISTINCT t.sid), "
-        + sql_str(day)
-        + " FROM subject_tags t JOIN subjects s ON s.sid=t.sid "
-        "WHERE t.dim='genre' AND s.has_play=1 GROUP BY t.val;"
-    )
-    chunks.append(
-        "INSERT INTO facets(combo_key,total,refreshed_at) SELECT "
-        "'kind='||s.kind||'|genre='||t.val, COUNT(DISTINCT t.sid), "
-        + sql_str(day)
-        + " FROM subject_tags t JOIN subjects s ON s.sid=t.sid "
-        "WHERE t.dim='genre' AND s.has_play=1 AND s.kind<>'' "
-        "GROUP BY s.kind, t.val;"
-    )
+        chunks.append(
+            "INSERT INTO facets(combo_key,total,refreshed_at) VALUES " + values + ";"
+        )
+    log(f"分面本地计算：{len(facet_items)} 个桶（可播 {len(playable_sids)} 部）")
 
     # 第 ④ 步：词表没吃下的原始词，累计进 tax_pending，等人工补别名
     for item in UNMAPPED.values():
@@ -685,3 +681,5 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
+

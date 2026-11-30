@@ -47,10 +47,10 @@ on:
         required: false
         default: false
       skip_facets:
-        description: "跳过分面重建（默认 true）。分面重建要扫 15 遍 4 万行 subjects，很吃 D1 读额度；只有改了词表/分类规则时才设 false"
+        description: "跳过分面重建（默认 false）。2026-11-30 起分面在 match.py 里本地算好再 INSERT，重建不读 D1，每天顺手刷新；只有临时赶时间才设 true"
         type: boolean
         required: false
-        default: true
+        default: false
 
 concurrency:
   group: catalog-sync
@@ -69,7 +69,7 @@ jobs:
       SITES: ${{ github.event.inputs.sites || '' }}
       FULL: ${{ github.event.inputs.full == 'true' && '1' || '0' }}
       APPLY: ${{ github.event.inputs.apply != 'false' && '1' || '0' }}
-      SKIP_FACETS: ${{ github.event.inputs.skip_facets == 'false' && '0' || '1' }}
+      SKIP_FACETS: ${{ github.event.inputs.skip_facets == 'true' && '1' || '0' }}
       ENRICH: ${{ github.event.inputs.enrich == 'true' && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
@@ -130,7 +130,7 @@ jobs:
 
       # 顺序不能换：subjects/tags 先立条目，links 决定 has_play，other 里是 stale + has_play 重算，
       # facets 依赖重算后的 has_play，lines 是详情页分集明细（最后、也最大）。
-      # 每日增量默认**不重建 facets**（SKIP_FACETS=1）：重建要跑 15 条 GROUP BY，
+      # 每日增量**默认重建 facets**（SKIP_FACETS=0）：2026-11-30 起分面由 match.py 本地计算，
       # 每条扫 4 万多行 subjects，一次约 60 万行读，天天跑会把 D1 每天 500 万行的读额度耗掉一大截。
       # 分面每月由 catalog-full 重建一次；改了词表/分类规则时手动 dispatch 一次并关掉 SKIP_FACETS。
       - name: Apply to D1
@@ -178,3 +178,6 @@ jobs:
             cloud/out/raw.json
           if-no-files-found: warn
           retention-days: 7
+
+
+
